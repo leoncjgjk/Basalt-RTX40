@@ -1,6 +1,7 @@
 // src/kernels/cpu/nvfp4_avx2_dpbusd.cpp - nvfp4_avx2_rows.inc built for AVX-VNNI: the same rows, with the products of
-// the unsigned |weight| bytes and the signed activations summed into int32 by `vpdpbusd` in place of the `vpmaddubsw`
-// and `vpmaddwd` that compute exactly those four-wise sums.  Only called behind cpu_avxvnni_ok() on a CPU without
+// the biased unsigned weight bytes (w + 12) and the signed activations summed into int32 by `vpdpbusd` in place of
+// the `vpmaddubsw` and `vpmaddwd` that compute exactly those four-wise sums, with the per-token seed correcting the
+// bias.  Only called behind cpu_avxvnni_ok() on a CPU without
 // AVX-VNNI-INT8 (which takes the one-instruction `vpdpbssd` build instead).
 
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
