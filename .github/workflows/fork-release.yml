@@ -2,7 +2,8 @@ name: fork-release
 
 # Builds the Windows x64 release package (all models, Ada sm_89) and:
 #   - on a Basalt-RTX40-v* tag push: creates or updates the GitHub Release with the packaged zip;
-#   - on a push to main: uploads the same package as a downloadable Actions artifact (no release).
+#   - on a push to main: uploads the same package as a downloadable Actions artifact (no release);
+#   - on manual workflow_dispatch: same as a main push (artifact only, unless dispatched on a tag).
 # Commits to main never create a release: cutting one is an explicit tag push whose name must equal
 # version-rtx40.txt (tools/package_release.py refuses a mismatch).
 on:
@@ -11,6 +12,7 @@ on:
       - main
     tags:
       - "Basalt-RTX40-v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
