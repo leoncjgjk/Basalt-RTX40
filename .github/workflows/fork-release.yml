@@ -1,0 +1,107 @@
+name: fork-release
+
+# Builds the Windows x64 release package (all models, Ada sm_89) and:
+#   - on a Basalt-RTX40-v* tag push: creates or updates the GitHub Release with the packaged zip;
+#   - on a push to main: uploads the same package as a downloadable Actions artifact (no release).
+# Commits to main never create a release: cutting one is an explicit tag push whose name must equal
+# version-rtx40.txt (tools/package_release.py refuses a mismatch).
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "Basalt-RTX40-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CUDA_VERSION: "13.0.2"
+
+jobs:
+  windows-release:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # same CUDA/ccache/MSVC setup as fork-ci; its own cache key so the all-models release build
+      # does not evict the qwen4exp test build's cache
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: fork-windows-2022-release
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it;
+      # nor the build machine's CUDA folder as a RUNPATH: the user's loader finds cuBLAS
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS=all
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
+          -DCMAKE_CUDA_ARCHITECTURES="89"
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Check release registrations against the non-deprecated models
+        run: |
+          want=$(awk -F '[ ()]+' '
+            $2 == "BASALT_BUILTIN_MODELS" { for (i = 3; i < NF; i++) known[$i] = 1 }
+            $2 == "BASALT_DEPRECATED_MODELS" { for (i = 3; i < NF; i++) deprecated[$i] = 1 }
+            END { for (m in known) if (!(m in deprecated)) print m }
+          ' cmake/models.cmake | sort)
+          have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], expected [${want//$'\n'/ }]" >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Package
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"          # package_release refuses a tag that differs from version-rtx40.txt
+          else
+            tag="$(tr -d '\r\n' < version-rtx40.txt)"
+          fi
+          python tools/package_release.py --tag "$tag" --platform windows-x64 --out dist
+          ls -l dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: basalt-windows-x64-${{ github.ref_name }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create or update the GitHub Release (tag push only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.zip --clobber
+          else
+            gh release create "$tag" dist/*.zip --title "$tag" --generate-notes
+          fi
