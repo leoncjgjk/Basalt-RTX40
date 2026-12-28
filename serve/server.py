@@ -337,7 +337,7 @@ def engine_echo(engine):
     """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
     report) in the server window once the engine is ready; what it wrote while loading is the load bars' business.
     `engine` may be a callable returning the engines that currently own the log: several model entries can share one
-    log file and a reload replaces one engine, while the one tail thread keeps following it."""
+    log file while the one tail thread keeps following it."""
     level = LevelReader()
     in_err_block = False
 
@@ -382,8 +382,8 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
 
 
-# log files already followed by a tail thread, and the engines currently owning each (a reload replaces one engine,
-# not the tail); several model entries can share one model log file
+# log files already followed by a tail thread, and the engines currently owning each; several model entries can
+# share one model log file
 _TAILED_LOGS: set = set()
 _LOG_ENGINES: dict = {}
 _LOG_LOCK = threading.Lock()
@@ -395,20 +395,14 @@ def _log_key(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def _track_log_engine(key: str, engine, replaces=None) -> None:
-    """Record `engine` as a writer of the log at `key`, dropping `replaces` (a rebuild's closed engine). The tuple is
-    replaced whole under the lock, so the tail thread's snapshot never changes under it and a start-up build racing a
-    remote reconfigure cannot drop the other's engine."""
+def _track_log_engine(key: str, engine) -> None:
+    """Record `engine` as a writer of the log at `key`. The tuple is replaced whole under the lock, so the tail
+    thread's snapshot never changes under it and concurrent builds cannot drop the other's engine."""
     with _LOG_LOCK:
-        if replaces is not None:
-            old_key = _log_key(replaces.log_path) if getattr(replaces, "log_path", None) else key
-            if old_key != key:
-                _LOG_ENGINES[old_key] = tuple(e for e in _LOG_ENGINES.get(old_key, ()) if e is not replaces)
-        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ())
-                                  if e is not replaces and e is not engine) + (engine,)
+        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ()) if e is not engine) + (engine,)
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False, replaces=None) -> Service:
+def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
     from serve.engine import modelfile
@@ -462,10 +456,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False, re
         if unfiltered_penalty(sampling_defaults):
             print(tagged("warning", f"{cfg['model_name']} repetition penalty without a tail filter can degrade "
                          "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
-        if not reload:
-            print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
-            for line in cfg["start_lines"]:
-                print(line, flush=True)
+        print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
+        for line in cfg["start_lines"]:
+            print(line, flush=True)
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
@@ -557,7 +550,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False, re
     if multi:
         svc.start_tries = SWAP_START_TRIES
     if not a.mock_engine and cfg.get("log"):
-        _track_log_engine(_log_key(cfg["log"]), engine, replaces)   # a reload hands the shared tail to the rebuilt engine
+        _track_log_engine(_log_key(cfg["log"]), engine)
     return svc
 
 

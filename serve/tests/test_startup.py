@@ -367,8 +367,8 @@ class BackgroundChecks(unittest.TestCase):
 
 
 class EngineLogTail(unittest.TestCase):
-    """Model entries that share one model file share its engine.log: one tail thread follows it, and a reload hands
-    its warning/error echo to the rebuilt engine instead of keeping the closed one."""
+    """Model entries that share one model file share its engine.log: one tail thread follows it, and a warning or
+    error echoes once when any of the log's engines is ready."""
 
     def setUp(self):
         server._TAILED_LOGS.clear()
@@ -393,7 +393,7 @@ class EngineLogTail(unittest.TestCase):
             "thinking_cycle_tokens": 0, "thinking_max_codeblocks": 0, "force_call_on_reopen": False,
             "max_running": 0, "script": ["hi"], "tokenizer": d})
 
-    def test_shared_log_is_followed_once_and_reload_hands_the_echo_to_the_new_engine(self):
+    def test_shared_log_is_followed_once_and_any_ready_engine_echoes(self):
         threads = []
 
         class FakeThread:
@@ -414,43 +414,27 @@ class EngineLogTail(unittest.TestCase):
                     mock.patch.dict(sys.modules, {"tokenizer": tokmod}):
                 one = server.build_model(a, self.cfg(log), logs, False, set())
                 two = server.build_model(a, self.cfg(log), logs, False, set())
-                self.assertEqual(len(threads), 1)
+                self.assertEqual(len(threads), 1)             # entries sharing one model log follow it once
                 self.assertEqual(server._LOG_ENGINES[key], (one.engine, two.engine))
                 echo = threads[0].kwargs["on_line"]
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     echo("basalt serve: warning: while unloaded", 100)
                 self.assertEqual(out.getvalue(), "")          # neither engine loaded yet
-                one.engine.known_ctx = 4096                   # not the last built entry, but it owns the writer
-                one.engine.loading = False
-                one.engine.unloaded = False
-                one.engine.log_ready_pos = 0
+                two.engine.known_ctx = 4096                   # not the one that started the tail, but sharing its log
+                two.engine.loading = False
+                two.engine.unloaded = False
+                two.engine.log_ready_pos = 0
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    echo("basalt serve: warning: from the first entry", 100)
-                self.assertEqual(out.getvalue(), "basalt serve: warning: from the first entry\n")
-
-                rebuilt = server.build_model(a, self.cfg(log), logs, False, set(), reload=True, replaces=one.engine)
-                self.assertEqual(len(threads), 1)             # the one tail is kept
-                self.assertEqual(server._LOG_ENGINES[key], (two.engine, rebuilt.engine))
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    echo("basalt serve: warning: rebuilt engine still unloaded", 100)
-                self.assertEqual(out.getvalue(), "")          # the closed engine no longer gates the echo
-                rebuilt.engine.known_ctx = 4096
-                rebuilt.engine.loading = False
-                rebuilt.engine.unloaded = False
-                rebuilt.engine.log_ready_pos = 0
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    echo("basalt serve: warning: after reload", 100)
-                self.assertEqual(out.getvalue(), "basalt serve: warning: after reload\n")
+                    echo("basalt serve: warning: from the second entry", 100)
+                self.assertEqual(out.getvalue(), "basalt serve: warning: from the second entry\n")
                 # Unload keeps known_ctx. The old writer must not echo the next writer's startup warnings.
-                rebuilt.engine.unload()
-                two.engine.loading = True
+                two.engine.unload()
+                one.engine.loading = True
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    echo("basalt serve: warning: loading the second entry", 180)
+                    echo("basalt serve: warning: loading the first entry", 180)
                 self.assertEqual(out.getvalue(), "")
 
 
