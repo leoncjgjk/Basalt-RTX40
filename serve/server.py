@@ -335,7 +335,9 @@ def drop_sidecar_vision(cfg: dict) -> None:
 
 def engine_echo(engine):
     """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
-    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business."""
+    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business.
+    `engine` may be a callable returning the engines that currently own the log: several model entries can share one
+    log file and a reload replaces one engine, while the one tail thread keeps following it."""
     level = LevelReader()
     in_err_block = False
 
@@ -350,7 +352,10 @@ def engine_echo(engine):
         else:
             in_err_block = False
             echo = lvl == WARN
-        if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
+        current = engine() if callable(engine) else engine
+        engines = current if isinstance(current, tuple) else (current,)
+        if echo and any(e is not None and getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
+                        and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
             out.write(text.rstrip() + "\n")
             out.flush()
@@ -374,11 +379,33 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
 
 
-# log paths already followed by a tail thread; several model entries can share one model log file
+# log files already followed by a tail thread, and the engines currently owning each (a reload replaces one engine,
+# not the tail); several model entries can share one model log file
 _TAILED_LOGS: set = set()
+_LOG_ENGINES: dict = {}
+_LOG_LOCK = threading.Lock()
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False) -> Service:
+def _log_key(path: str) -> str:
+    # log paths come from one cache_root per server process; stay lexical so a symlink retarget does not look like a
+    # new log to the tail while it is already following the same path
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _track_log_engine(key: str, engine, replaces=None) -> None:
+    """Record `engine` as a writer of the log at `key`, dropping `replaces` (a rebuild's closed engine). The tuple is
+    replaced whole under the lock, so the tail thread's snapshot never changes under it and a start-up build racing a
+    remote reconfigure cannot drop the other's engine."""
+    with _LOG_LOCK:
+        if replaces is not None:
+            old_key = _log_key(replaces.log_path) if getattr(replaces, "log_path", None) else key
+            if old_key != key:
+                _LOG_ENGINES[old_key] = tuple(e for e in _LOG_ENGINES.get(old_key, ()) if e is not replaces)
+        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ())
+                                  if e is not replaces and e is not engine) + (engine,)
+
+
+def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False, replaces=None) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
     from serve.engine import modelfile
@@ -470,11 +497,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False) ->
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            log_path = os.path.abspath(cfg["log"])
-            if not reload and log_path not in _TAILED_LOGS:   # entries may share one model log: follow it once
-                _TAILED_LOGS.add(log_path)
+            log_key = _log_key(cfg["log"])
+            with _LOG_LOCK:
+                follow = log_key not in _TAILED_LOGS  # entries may share one model log: follow it once
+                if follow:
+                    _TAILED_LOGS.add(log_key)
+            if follow:
                 print(f"[server] engine log: {cfg['log']}", flush=True)
-                echo_engine_line = engine_echo(engine)
+                echo_engine_line = engine_echo(lambda key=log_key: _LOG_ENGINES.get(key, ()))
                 threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
                                  kwargs={"on_line": echo_engine_line,
                                          "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
@@ -523,6 +553,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False) ->
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
+    if not a.mock_engine and cfg.get("log"):
+        _track_log_engine(_log_key(cfg["log"]), engine, replaces)   # a reload hands the shared tail to the rebuilt engine
     return svc
 
 
