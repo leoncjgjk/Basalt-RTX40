@@ -374,7 +374,11 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+# log paths already followed by a tail thread; several model entries can share one model log file
+_TAILED_LOGS: set = set()
+
+
+def build_model(a, cfg: dict, logs, multi: bool, known, reload: bool = False) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
     from serve.engine import modelfile
@@ -428,9 +432,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if unfiltered_penalty(sampling_defaults):
             print(tagged("warning", f"{cfg['model_name']} repetition penalty without a tail filter can degrade "
                          "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
-        print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
-        for line in cfg["start_lines"]:
-            print(line, flush=True)
+        if not reload:
+            print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
+            for line in cfg["start_lines"]:
+                print(line, flush=True)
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
@@ -465,11 +470,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            print(f"[server] engine log: {cfg['log']}", flush=True)
-            echo_engine_line = engine_echo(engine)
-            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
-                             kwargs={"on_line": echo_engine_line,
-                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+            log_path = os.path.abspath(cfg["log"])
+            if not reload and log_path not in _TAILED_LOGS:   # entries may share one model log: follow it once
+                _TAILED_LOGS.add(log_path)
+                print(f"[server] engine log: {cfg['log']}", flush=True)
+                echo_engine_line = engine_echo(engine)
+                threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
+                                 kwargs={"on_line": echo_engine_line,
+                                         "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
