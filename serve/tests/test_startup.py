@@ -423,6 +423,7 @@ class EngineLogTail(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")          # neither engine loaded yet
                 one.engine.known_ctx = 4096                   # not the last built entry, but it owns the writer
                 one.engine.loading = False
+                one.engine.unloaded = False
                 one.engine.log_ready_pos = 0
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
@@ -438,11 +439,19 @@ class EngineLogTail(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")          # the closed engine no longer gates the echo
                 rebuilt.engine.known_ctx = 4096
                 rebuilt.engine.loading = False
+                rebuilt.engine.unloaded = False
                 rebuilt.engine.log_ready_pos = 0
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     echo("basalt serve: warning: after reload", 100)
                 self.assertEqual(out.getvalue(), "basalt serve: warning: after reload\n")
+                # Unload keeps known_ctx. The old writer must not echo the next writer's startup warnings.
+                rebuilt.engine.unload()
+                two.engine.loading = True
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: loading the second entry", 180)
+                self.assertEqual(out.getvalue(), "")
 
 
 class Lazily(unittest.TestCase):
