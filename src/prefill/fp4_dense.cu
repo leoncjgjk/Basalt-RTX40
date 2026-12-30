@@ -29,6 +29,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp4_dense {

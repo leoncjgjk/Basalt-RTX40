@@ -2,6 +2,7 @@
 // product against a double reference on the same codes (a chunk whose rows are not a tile multiple), the Add epilogue,
 // each row the same whatever the chunk's length, and a segmented product against separate products.  --bench: TFLOP/s (random data) at the Qwen3.8-27B projection shapes,
 // 2048 rows, and the segmented products.  Exit 77 without a GPU.
+#include "basalt/core/diag.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda_fp8.h>
@@ -53,11 +54,20 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool bench_run = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--bench")) bench_run = true;
+        else if (!std::strcmp(argv[i], "--exp") && i + 1 < argc) {
+            const char* kv = argv[++i];
+            const char* eq = std::strchr(kv, '=');
+            if (eq && eq != kv) basalt::core::diagnostics().exp[std::string(kv, eq)] = std::atof(eq + 1);
+        }
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    if (bench_run) {
         const int64_t shapes[][2] = {{16384, 5120}, {14336, 5120}, {5120, 6144}, {34816, 5120}, {5120, 17408}};
         const int64_t T = 2048;
         for (const auto& sh : shapes) {
@@ -221,7 +231,10 @@ int main(int argc, char** argv) {
     }
     std::printf("fp8 quantize: scales %s, max relative rounding %.3g (E4M3: 1/16)\n", fails ? "WRONG" : "exact", qerr);
     if (!std::isfinite(qerr) || qerr > 0.0626) ++fails;
-    // the product against double on the same codes
+    // the product against double on the same codes (--exp fp8_ada_native=1 finishes each k32 step in fp32 after the FP8
+    // mma, which bounds its reduced accumulator to one step and the error to ~1e-4)
+    const bool native = basalt::core::exp_flag("fp8_ada_native", 0) != 0;
+    const double product_bound = native ? 5e-4 : 1e-5;
     double perr = 0;
     for (int64_t t = 0; t < T; ++t)
         for (int64_t m = 0; m < M; ++m) {
@@ -238,8 +251,9 @@ int main(int argc, char** argv) {
             if (!std::isfinite(got) || !std::isfinite(err)) ++fails;
             else perr = std::max(perr, err);
         }
-    std::printf("fp8 gemm vs double on the codes: max |err| / sum|w a| %.3g\n", perr);
-    if (!std::isfinite(perr) || perr > 1e-5) ++fails;
+    std::printf("fp8 gemm vs double on the codes: max |err| / sum|w a| %.3g (bound %.0e%s)\n", perr, product_bound,
+                native ? ", fp8_ada_native=1" : "");
+    if (!std::isfinite(perr) || perr > product_bound) ++fails;
     // each row the same at a shorter chunk; Add
     fp8::quantize(dx, 130, K, K, act, nullptr);
     fp8::gemm(dw, M, K, dws, act, 130, dy2, M, fp8::Epilogue::Store, nullptr);

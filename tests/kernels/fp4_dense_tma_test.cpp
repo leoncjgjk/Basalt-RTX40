@@ -3,6 +3,7 @@
 // token's row is the same bits at 1, 1000 and 1100 tokens, and the rereading quantizers' at 256 and 2000.  --bench:
 // TFLOP/s at the Qwen3.8-27B MLP shapes against the cp.async path of prefill::fp4::run (12.0 only; on 8.9 the product
 // is the FP8-tensor-core kernel).  Exit 77 without a GPU.
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -237,9 +238,18 @@ int bench();
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool bench_run = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--bench")) bench_run = true;
+        else if (!std::strcmp(argv[i], "--exp") && i + 1 < argc) {
+            const char* kv = argv[++i];
+            const char* eq = std::strchr(kv, '=');
+            if (eq && eq != kv) basalt::core::diagnostics().exp[std::string(kv, eq)] = std::atof(eq + 1);
+        }
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
+    if (bench_run) return bench();
 
     if (!amax_strided() || !large_chunk()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again

@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp8 {
@@ -381,12 +382,26 @@ __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float&
                  : "r"(e4m3x2_h2(a2)), "r"(e4m3x2_h2(a3)), "r"(e4m3x2_h2(a2 >> 16)), "r"(e4m3x2_h2(a3 >> 16)),
                    "r"(e4m3x2_h2(b1)), "r"(e4m3x2_h2(b1 >> 16)));
 }
+// --exp fp8_ada_native=1: the k32 e4m3 mma straight from the loaded codes, each k32 step's sum finished in fp32 before
+// the next (the FP8 accumulator keeps ~14 bits, so a whole K chain on it loses ~1e-3, a single k32 step ~1e-4).
+__device__ __forceinline__ void mma_e4m3_native(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
+                                                unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    float d0, d1, d2, d3;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0f));
+    c0 = __fadd_rn(c0, d0);
+    c1 = __fadd_rn(c1, d1);
+    c2 = __fadd_rn(c2, d2);
+    c3 = __fadd_rn(c3, d3);
+}
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(n) : "memory");
 }
 __device__ __forceinline__ int sw64(int row, int byte) { return row * BK + (byte ^ ((row & 3) << 4)); }
 
-template <bool BF16>
+template <bool BF16, bool NATIVE = false>
 __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ AdaArgs p) {
     __shared__ __align__(128) unsigned char smem[SMEM];
     unsigned char* const act_s = smem;
@@ -451,9 +466,14 @@ __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ Ad
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int mr = 0; mr < MR; ++mr)
-                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
-                             a[mt][0], a[mt][1], a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
+                for (int mr = 0; mr < MR; ++mr) {
+                    if constexpr (NATIVE)
+                        mma_e4m3_native(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
+                                        a[mt][0], a[mt][1], a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
+                    else
+                        mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
+                                 a[mt][0], a[mt][1], a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
+                }
         }
         __syncthreads();
     }
@@ -740,10 +760,20 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.k_cols = (int) w_cols;
     p.tok_tiles = (int) ((rows + BT - 1) / BT);
     p.epi = (int) epi;
-    if (bf16)
-        gemm_kernel_ada<true><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
-    else
-        gemm_kernel_ada<false><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
+    // --exp fp8_ada_native=1: the native e4m3 k32 mma (each k32 step finished in fp32); a 128-token tile was tried and is
+    // no faster (134 registers -> 1 block an SM, or spills at 128), the kernel staying L2-bound at ~133 TFLOP/s on the 4070.
+    static const bool native = basalt::core::exp_flag("fp8_ada_native", 0) != 0;
+    if (bf16) {
+        if (native)
+            gemm_kernel_ada<true, true><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
+        else
+            gemm_kernel_ada<true><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
+    } else {
+        if (native)
+            gemm_kernel_ada<false, true><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
+        else
+            gemm_kernel_ada<false><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
+    }
     ck("gemm");
 }
 #endif

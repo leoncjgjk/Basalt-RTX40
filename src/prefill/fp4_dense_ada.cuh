@@ -44,6 +44,12 @@ __device__ __forceinline__ uint32_t ada_codes_i8(uint32_t v) {
     const uint32_t m = v & 0x7777u, neg = __byte_perm(0u, 0xffffffffu, (v >> 1) & 0x4444u);
     return (__byte_perm(0x03020100u, 0x0C080604u, m) & ~neg) | (__byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, m) & neg);
 }
+// four E2M1 codes (the low 16 bits) as four E4M3 bytes (exact) for the native e4m3 mma (--exp fp4_ada_e4m3=1)
+__device__ __forceinline__ uint32_t ada_codes_e4m3(uint32_t v) {
+    const uint32_t mag = __byte_perm(0x3c383000u, 0x4c484440u, v & 0x7777u);
+    const uint32_t sign = __byte_perm(0u, 0x80808080u, (v >> 1) & 0x4444u);
+    return mag | sign;
+}
 // 16-byte piece `ks` of a 128-byte row: 8 rows' pieces of one ks fall in 8 different 16-byte banks
 __device__ __forceinline__ int ada_at(int row, int ks) { return row * 128 + ((ks ^ (row & 7)) << 4); }
 // A's 16 x 16 times B's 16 x 8, the sums as floats kBias + sum (the integer is added to the bits of a float whose ulp is 1)
@@ -55,9 +61,15 @@ __device__ __forceinline__ void ada_mma_i8(float (&c)[4], uint32_t a0, uint32_t 
 #pragma unroll
     for (int j = 0; j < 4; ++j) c[j] = __int_as_float(r[j]);
 }
+// --exp fp4_ada_e4m3=1: the same 16-product group on the native e4m3 mma (exact for the group, its f32 sum scaled once)
+__device__ __forceinline__ void ada_mma_e4m3(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b), "f"(0.0f));
+}
 
 // F32: SwiGLU's output in fp32, or NVFP4 with p.q
-template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false, bool E4M3 = false>
 __global__ void __launch_bounds__(kAdaThreads, 1) fp4_dense_ada_kernel(const __grid_constant__ AdaParams p) {
     // a block: 128 tokens x 128 weight rows (SwiGLU: 64 gate rows and the same 64 up rows), 8 warps of 32 tokens x 64 rows.
     // A stage is 128 values of every row; each thread unpacks 64 values of one token and of one weight row, whose bytes
@@ -111,7 +123,8 @@ __global__ void __launch_bounds__(kAdaThreads, 1) fp4_dense_ada_kernel(const __g
                 const uint4 c = q.c[j >> 1];
                 const uint32_t x = j & 1 ? c.z : c.x, y = j & 1 ? c.w : c.y;
                 *reinterpret_cast<uint4*>(sm + ada_at(r, half * 4 + j)) =
-                    make_uint4(ada_codes_i8(x), ada_codes_i8(x >> 16), ada_codes_i8(y), ada_codes_i8(y >> 16));
+                    E4M3 ? make_uint4(ada_codes_e4m3(x), ada_codes_e4m3(x >> 16), ada_codes_e4m3(y), ada_codes_e4m3(y >> 16))
+                         : make_uint4(ada_codes_i8(x), ada_codes_i8(x >> 16), ada_codes_i8(y), ada_codes_i8(y >> 16));
                 sc[half * 4 + j][r] = ada_scale((q.s >> (8 * j)) & 0xffu);
             }
         };
@@ -148,19 +161,27 @@ __global__ void __launch_bounds__(kAdaThreads, 1) fp4_dense_ada_kernel(const __g
                 const float2 sb = *reinterpret_cast<const float2*>(bsp + row);
 #pragma unroll
                 for (int mt = 0; mt < kAdaMT; ++mt) {
-                    float c[4];
-                    ada_mma_i8(c, af[mt][0], af[mt][1], bf);
+                    if constexpr (E4M3) {
+                        float d[4];
+                        ada_mma_e4m3(d, af[mt][0], af[mt][1], bf);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)   // (the group's sum and its first scaling are exact)
-                        acc[mt][mn][j] = fmaf((c[j] - kAdaBias) * (j & 1 ? sb.y : sb.x), sa[mt][j >> 1], acc[mt][mn][j]);
+                        for (int j = 0; j < 4; ++j)   // (the group's sum in the mma, its scaling once in fp32)
+                            acc[mt][mn][j] = fmaf(d[j], (j & 1 ? sb.y : sb.x) * sa[mt][j >> 1], acc[mt][mn][j]);
+                    } else {
+                        float c[4];
+                        ada_mma_i8(c, af[mt][0], af[mt][1], bf);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)   // (the group's sum and its first scaling are exact)
+                            acc[mt][mn][j] = fmaf((c[j] - kAdaBias) * (j & 1 ? sb.y : sb.x), sa[mt][j >> 1], acc[mt][mn][j]);
+                    }
                 }
             }
         }
         __syncthreads();
     }
 
-    const float s0 = *p.ws0 * 0.25f;   // both sides' codes are doubled
-    const float s1 = SWIGLU ? *p.ws1 * 0.25f : 0.0f;
+    const float s0 = *p.ws0 * (E4M3 ? 1.0f : 0.25f);   // both sides' int8 codes are doubled
+    const float s1 = SWIGLU ? *p.ws1 * (E4M3 ? 1.0f : 0.25f) : 0.0f;
 #pragma unroll
     for (int mm = 0; mm < kAdaMT; ++mm)
 #pragma unroll
@@ -285,6 +306,10 @@ void launch_ada(const void* w0, const void* w1, const float* ws0, const float* w
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((q.codes ? padded(tokens) : tokens + 127) / 128);   // quantized: the padding's scales too
     const int row_tiles = (int) (rows / (SWIGLU ? 64 : 128));
-    fp4_dense_ada_kernel<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kAdaThreads, 0, s>>>(p);
+    static const bool e4m3 = basalt::core::exp_flag("fp4_ada_e4m3", 0) != 0;
+    if (e4m3)
+        fp4_dense_ada_kernel<SWIGLU, ADD, BF, F32, true><<<(unsigned) (row_tiles * p.tok_tiles), kAdaThreads, 0, s>>>(p);
+    else
+        fp4_dense_ada_kernel<SWIGLU, ADD, BF, F32, false><<<(unsigned) (row_tiles * p.tok_tiles), kAdaThreads, 0, s>>>(p);
     ck(cudaGetLastError(), "product");
 }
